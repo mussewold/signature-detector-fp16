@@ -33,6 +33,9 @@ dark tone at roughly the same stroke width and scale. Because of that:
 - The cleaning can leave small artefacts: a tiny loop filled in, two close
   strokes merged, a short break in a line, or a rough edge. These are not
   features of the signature.
+- Some images were low resolution and have been enlarged, so edges can look
+  blocky or soft and fine detail may be missing. Judge only what is clearly
+  resolved, and treat detail too small to make out as not visible.
 
 Occasionally a mark that is not part of the signature survives the cleaning.
 Only the pen strokes of the signature count; treat anything else as blank
@@ -229,14 +232,26 @@ For each feature below, give one verdict:
 
 Verdicts:
 - "match": the feature is the same in both.
-- "natural_variation": the feature differs in a way one person's signature
-  normally varies from day to day. Small changes in spacing, slant, the size
-  of a loop or the length of a stroke usually fall here.
-- "significant_difference": the feature differs in a way that habit does not
-  explain. Differences in how a shape is built, the direction a stroke was
-  drawn, the proportions between parts, or a smooth path in one and a shaky
-  path in the other usually fall here.
+- "natural_variation": the feature differs in degree, not in kind. One
+  person's signature changes from day to day, and low-resolution ink
+  exaggerates this. Differences in size, proportions between parts, spacing,
+  slant angle, the size of a loop, or the length or curve of a stroke belong
+  here, even when they are easy to see.
+- "significant_difference": the feature differs in kind. Use it only when you
+  can point to one of these:
+  - a letter or shape built from different strokes;
+  - a stroke clearly drawn in a different direction;
+  - a part present in one signature and absent in the other, such as a
+    flourish, an underline or a whole letter group;
+  - a clearly different overall design, such as a readable name in one and an
+    unreadable scribble in the other;
+  - a smooth path in one and a path that is shaky throughout in the other.
 - "cannot_assess": the feature is not visible clearly enough in one or both.
+
+A "significant_difference" should be something a reviewer could confirm at a
+glance from your two boxes. If a difference is only a matter of how much, or
+you are unsure whether it is real at this resolution, it is
+"natural_variation".
 
 Evidence rules:
 - For every verdict except "cannot_assess", give one box on A and one box on B
@@ -406,9 +421,47 @@ CROSS_CHECK = {
 # to let "partial" overlaps through and refer only "heavy" ones.
 REFER_ON_OVERLAP = True
 
-MAX_CANNOT_ASSESS = 4   # of the 11 features
+MAX_CANNOT_ASSESS = 5   # of the 11 features
 MAX_CONTRADICTIONS = 1  # between the two calls
 MAX_DROPPED = 2         # findings discarded for missing or invalid evidence
+
+# The Describer labels each signature separately, so two genuine signatures
+# often land on neighbouring options ("upright" vs "right", "few" vs "many").
+# Only options that are far apart count as a clear difference.
+ORDERED = {
+    "legibility": ["readable_name", "partly_readable", "unreadable_scribble"],
+    "ink_groups": ["1", "2", "3", "4_or_more"],
+    "slant": ["left", "upright", "right"],
+    "baseline": ["falling", "flat", "rising"],
+    "letter_shapes": ["rounded", "mixed", "angular"],
+    "loops": ["none", "few", "many"],
+    "connectivity": ["mostly_connected", "mixed", "mostly_separate"],
+    "line_quality": ["smooth", "mixed", "shaky"],
+}
+# Options that are compatible with any other option of that attribute.
+COMPATIBLE_WITH_ANY = {
+    "script": {"mixed", "other"},
+    "slant": {"mixed"},
+    "baseline": {"wavy"},
+    "final_stroke_direction": {"curls_back"},
+}
+OPPOSITES = {"final_stroke_direction": [{"up", "down"}, {"left", "right"}]}
+
+
+def clearly_different(attribute: str, a: str, b: str) -> bool:
+    """True only when two Describer options are far apart, not just neighbours."""
+    if a == b or "cannot_determine" in (a, b):
+        return False
+    if {a, b} & COMPATIBLE_WITH_ANY.get(attribute, set()):
+        return False
+    if attribute in ORDERED:
+        scale = ORDERED[attribute]
+        return abs(scale.index(a) - scale.index(b)) >= 2
+    if attribute in OPPOSITES:
+        return {a, b} in OPPOSITES[attribute]
+    if attribute == "underline_or_flourish":
+        return "none" in (a, b)  # underline vs flourish is easy to confuse
+    return True  # script, first_element, dots_or_diacritics
 
 
 def contradictions(description: dict, comparison: dict) -> list:
@@ -417,11 +470,13 @@ def contradictions(description: dict, comparison: dict) -> list:
     verdicts = {f["feature"]: f["verdict"] for f in comparison["findings"]}
     found = []
     for attribute, feature in CROSS_CHECK.items():
-        if "cannot_determine" in (one[attribute], two[attribute]):
+        a, b = one[attribute], two[attribute]
+        if "cannot_determine" in (a, b):
             continue
-        same = one[attribute] == two[attribute]
         verdict = verdicts[feature]
-        if (same and verdict == "significant_difference") or (not same and verdict == "match"):
+        if (a == b and verdict == "significant_difference") or (
+            clearly_different(attribute, a, b) and verdict == "match"
+        ):
             found.append(feature)
     return found
 
@@ -436,31 +491,31 @@ def security_review(description: dict, comparison: dict) -> list:
     for key in ("image_1", "image_2"):
         image = description[key]
         if not image["usable"]:
-            reasons.append(f"{key}: not usable ({', '.join(image['issues']) or 'heavy overlap'})")
+            reasons.append(f"unusable_image: {key} ({', '.join(image['issues']) or 'heavy overlap'})")
         elif REFER_ON_OVERLAP and image["obscured"] == "partial":
             kinds = sorted({m["type"] for m in image["leftover_marks"] if m["overlaps_signature"]})
-            reasons.append(f"{key}: a leftover mark crosses the signature ({', '.join(kinds) or 'unspecified'})")
+            reasons.append(f"overlap: {key} has a leftover mark across the signature ({', '.join(kinds) or 'unspecified'})")
         if image["text_addressed_to_reader"]:
-            reasons.append(f"{key}: contains text addressed to the reader")
+            reasons.append(f"text_in_image: {key} contains text addressed to the reader")
     if comparison["text_addressed_to_reader"]:
-        reasons.append("comparison images contain text addressed to the reader")
+        reasons.append("text_in_image: comparison images contain text addressed to the reader")
     if comparison["overlay_nearly_identical"]:
-        reasons.append("signatures coincide almost exactly (possible tracing or copy)")
+        reasons.append("near_identical: signatures coincide almost exactly (possible tracing or copy)")
 
     # Output outside the requested shape suggests the model was steered.
     unexpected = description["unexpected"] + comparison["unexpected"]
     if unexpected:
-        reasons.append(f"model output had unrequested fields: {', '.join(unexpected)}")
+        reasons.append(f"unrequested_fields: {', '.join(unexpected)}")
     if len(comparison["dropped"]) > MAX_DROPPED:
-        reasons.append(f"{len(comparison['dropped'])} findings had no valid evidence")
+        reasons.append(f"no_evidence: {len(comparison['dropped'])} findings had no valid evidence")
 
     not_assessed = sum(f["verdict"] == "cannot_assess" for f in comparison["findings"])
     if not_assessed > MAX_CANNOT_ASSESS:
-        reasons.append(f"{not_assessed} of {len(FEATURES)} features could not be assessed")
+        reasons.append(f"cannot_assess: {not_assessed} of {len(FEATURES)} features could not be assessed")
 
     disagreed = contradictions(description, comparison)
     if len(disagreed) > MAX_CONTRADICTIONS:
-        reasons.append(f"the two calls contradict each other on: {', '.join(disagreed)}")
+        reasons.append(f"contradiction: the two calls disagree on {', '.join(disagreed)}")
     return reasons
 
 
@@ -469,26 +524,41 @@ def security_review(description: dict, comparison: dict) -> list:
 # --------------------------------------------------------------------------
 
 MIN_DIFFERENCES_FOR_INCONSISTENT = 3     # Comparer "significant_difference" verdicts
-MIN_ATTRIBUTE_DIFFS_FOR_INCONSISTENT = 2  # Describer attributes that differ
-MAX_ATTRIBUTE_DIFFS_FOR_CONSISTENT = 1
+MIN_ATTRIBUTE_DIFFS_FOR_INCONSISTENT = 1  # Describer attributes that clearly differ
+MAX_DIFFERENCES_FOR_CONSISTENT = 1       # allowed only outside CORE_FEATURES
+MAX_ATTRIBUTE_DIFFS_FOR_CONSISTENT = 2
+CORE_FEATURES = {"overall_form", "letter_construction"}
+
+# Refer reasons that point to manipulation. The rest mean "not sure".
+SECURITY_CODES = {"text_in_image", "near_identical", "unrequested_fields"}
+
+
+def _refer(reasons: list) -> dict:
+    codes = {reason.split(":")[0] for reason in reasons}
+    return {
+        "decision": "refer",
+        "refer_kind": "security" if codes & SECURITY_CODES else "uncertain",
+        "reasons": reasons,
+    }
 
 
 def decide(description: dict, comparison: dict) -> dict:
     """Make the final decision from the two validated outputs.
 
     Returns {"decision": "consistent" | "inconsistent" | "refer", "reasons": [...]}.
-    The security review runs first and wins: any reason there means "refer".
-    "consistent" and "inconsistent" each need both calls to point the same
-    way; everything in between goes to a human.
+    A "refer" also carries "refer_kind":
+      - "security":  signs of manipulation. Always send to a human.
+      - "uncertain": the evidence is weak or mixed. Another checker's confident
+                     result may stand in place of this one.
+    Each reason starts with a short code ("overlap: ...") for tally_reasons().
     """
     reasons = security_review(description, comparison)
     if reasons:
-        return {"decision": "refer", "reasons": reasons}
+        return _refer(reasons)
 
     one, two = description["image_1"]["attributes"], description["image_2"]["attributes"]
     attribute_diffs = [
-        name for name in ATTRIBUTES
-        if "cannot_determine" not in (one[name], two[name]) and one[name] != two[name]
+        name for name in ATTRIBUTES if clearly_different(name, one[name], two[name])
     ]
     differences = [
         f["feature"] for f in comparison["findings"] if f["verdict"] == "significant_difference"
@@ -502,18 +572,29 @@ def decide(description: dict, comparison: dict) -> dict:
             "decision": "inconsistent",
             "reasons": [
                 f"significant differences in: {', '.join(differences)}",
-                f"descriptions differ on: {', '.join(attribute_diffs)}",
+                f"descriptions clearly differ on: {', '.join(attribute_diffs)}",
             ],
         }
-    if not differences and len(attribute_diffs) <= MAX_ATTRIBUTE_DIFFS_FOR_CONSISTENT:
+    if (
+        len(differences) <= MAX_DIFFERENCES_FOR_CONSISTENT
+        and not CORE_FEATURES & set(differences)
+        and len(attribute_diffs) <= MAX_ATTRIBUTE_DIFFS_FOR_CONSISTENT
+    ):
         return {
             "decision": "consistent",
-            "reasons": ["no significant differences, and the two descriptions agree"],
+            "reasons": ["no significant difference in form or construction, and the descriptions agree"],
         }
-    return {
-        "decision": "refer",
-        "reasons": [
-            f"evidence is mixed: {len(differences)} significant differences, "
-            f"{len(attribute_diffs)} differing attributes"
-        ],
-    }
+    return _refer([
+        f"mixed_evidence: significant differences in {', '.join(differences) or 'none'}; "
+        f"descriptions clearly differ on {', '.join(attribute_diffs) or 'none'}"
+    ])
+
+
+def tally_reasons(results: list) -> dict:
+    """Count refer reasons by code across many decide() results, most common first."""
+    counts = {}
+    for result in results:
+        if result["decision"] == "refer":
+            for code in {reason.split(":")[0] for reason in result["reasons"]}:
+                counts[code] = counts.get(code, 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: -item[1]))
